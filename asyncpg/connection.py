@@ -2407,7 +2407,10 @@ async def connect(dsn=None, *,
         - ``"disable"`` - in the order they are listed
         - ``"random"`` - in a random order, chosen again on every
           connection attempt, which spreads connections (for example,
-          those of a pool) across the hosts
+          those of a pool) across the hosts.  Each host name is resolved
+          and its addresses are tried in a random order too, so a single
+          name with several addresses spreads connections as well.  TLS
+          verification and GSSAPI still use the host name.
 
         If not specified, the value parsed from the *dsn* argument or the
         service file is used, or the value of the ``PGLOADBALANCEHOSTS``
