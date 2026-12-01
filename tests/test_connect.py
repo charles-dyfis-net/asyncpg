@@ -2009,8 +2009,10 @@ class TestLoadBalanceHosts(tb.TestCase):
         async def getaddrinfo(host, port, **_):
             if host not in addresses:
                 raise socket.gaierror(socket.EAI_NONAME, 'unknown host')
-            # Entries are an address string or a full sockaddr tuple.
-            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP,
+            # Entries are an IPv4 address string or a full sockaddr tuple.
+            return [(socket.AF_INET6 if isinstance(a, tuple) and len(a) == 4
+                     else socket.AF_INET,
+                     socket.SOCK_STREAM, socket.IPPROTO_TCP,
                      '', a if isinstance(a, tuple) else (a, port))
                     for a in addresses[host]]
 
@@ -2068,8 +2070,28 @@ class TestLoadBalanceHosts(tb.TestCase):
                            ('fe80::1', 5432, 0, 3),
                            ('2001:db8::1', 5432, 0, 0)],
                 })
-        self.assertEqual(tried, [('2001:db8::1', 'db'), ('fe80::1%3', 'db'),
+        self.assertEqual(tried, [('192.0.2.2', 'db'), ('192.0.2.1', 'db'),
+                                 ('2001:db8::1', 'db'), ('fe80::1%3', 'db')])
+
+    async def test_load_balance_hosts_random_keeps_family_order(self):
+        with unittest.mock.patch.object(
+            connect_utils.random, 'sample',
+            side_effect=lambda seq, k: list(reversed(seq)),
+        ):
+            tried, _, _ = await self.connect_targets(
+                host='db', load_balance_hosts='random', addresses={
+                    'db': [('2001:db8::1', 5432, 0, 0), '192.0.2.1',
+                           ('2001:db8::2', 5432, 0, 0), '192.0.2.2'],
+                })
+        self.assertEqual(tried, [('2001:db8::2', 'db'), ('2001:db8::1', 'db'),
                                  ('192.0.2.2', 'db'), ('192.0.2.1', 'db')])
+
+    async def test_load_balance_hosts_random_empty_resolution(self):
+        tried, _, error = await self.connect_targets(
+            host='db', load_balance_hosts='random', addresses={'db': []})
+        self.assertEqual(tried, [])
+        self.assertIsInstance(error, socket.gaierror)
+        self.assertIn('resolved to no addresses', str(error))
 
     async def test_load_balance_hosts_random_skips_unresolvable_host(self):
         with unittest.mock.patch.object(
@@ -2214,6 +2236,80 @@ class TestConnectTimeout(tb.ClusterTestCase):
             )
         self.assertIs(con, primary)
         hung.terminate.assert_called_once_with()
+
+
+class TestConnectAttempts(tb.TestCase):
+
+    async def test_password_callable_runs_once_per_connect(self):
+        password = unittest.mock.Mock(return_value='secret')
+        seen = []
+
+        async def connect_addr(*, params, params_input, **_):
+            seen.append((params.password, params_input.password))
+            raise ConnectionRefusedError
+
+        with unittest.mock.patch.object(
+            connect_utils, '_connect_addr', side_effect=connect_addr,
+        ):
+            with self.assertRaises(ConnectionRefusedError):
+                await asyncpg.connect(
+                    host=['first', 'second', 'third'], user='postgres',
+                    database='postgres', ssl=False, password=password)
+        password.assert_called_once_with()
+        self.assertEqual(seen, [('secret', password)] * 3)
+
+    async def test_rejected_connection_closes_before_next_attempt(self):
+        rejected = unittest.mock.Mock(spec=pg_connection.Connection)
+        selected = unittest.mock.Mock(spec=pg_connection.Connection)
+        outcomes = iter([rejected, selected])
+        terminated_before_second = []
+
+        async def connect_addr(**_):
+            conn = next(outcomes)
+            if conn is selected:
+                terminated_before_second.append(rejected.terminate.called)
+            return conn
+
+        with unittest.mock.patch.object(
+            connect_utils, '_connect_addr', side_effect=connect_addr,
+        ), unittest.mock.patch.object(
+            connect_utils, '_can_use_connection', side_effect=[False, True],
+        ):
+            con = await asyncpg.connect(
+                host=['first', 'second'], user='postgres',
+                database='postgres', ssl=False,
+                target_session_attrs='primary')
+        self.assertIs(con, selected)
+        self.assertEqual(terminated_before_second, [True])
+        selected.terminate.assert_not_called()
+
+    async def test_prefer_standby_keeps_unmatched_until_the_end(self):
+        first = unittest.mock.Mock(spec=pg_connection.Connection)
+        second = unittest.mock.Mock(spec=pg_connection.Connection)
+        outcomes = iter([first, second])
+        terminated_before_second = []
+
+        async def connect_addr(**_):
+            conn = next(outcomes)
+            if conn is second:
+                terminated_before_second.append(first.terminate.called)
+            return conn
+
+        with unittest.mock.patch.object(
+            connect_utils, '_connect_addr', side_effect=connect_addr,
+        ), unittest.mock.patch.object(
+            connect_utils, '_can_use_connection', return_value=False,
+        ), unittest.mock.patch.object(
+            connect_utils.random, 'choice', side_effect=lambda seq: seq[1],
+        ):
+            con = await asyncpg.connect(
+                host=['first', 'second'], user='postgres',
+                database='postgres', ssl=False,
+                target_session_attrs='prefer-standby')
+        self.assertIs(con, second)
+        self.assertEqual(terminated_before_second, [False])
+        first.terminate.assert_called_once_with()
+        second.terminate.assert_not_called()
 
 
 class TestConnection(tb.ConnectedTestCase):
